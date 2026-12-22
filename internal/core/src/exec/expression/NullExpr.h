@@ -52,9 +52,10 @@ class PhyNullExpr : public SegmentExpr {
                       false,
                       false,
                       {},
-                      snapshot),
+                      snapshot,
+                      /*structure_only=*/
+                      !IsOrdinaryVectorDataType(expr->column_.data_type_)),
           expr_(expr) {
-        // DetermineExecPath();
     }
 
     void

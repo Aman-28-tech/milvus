@@ -59,6 +59,7 @@
 #include "query/PlanProto.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/SegmentInterface.h"
+#include "segcore/VoeColumn.h"
 #include "segcore/SegmentGrowingImpl.h"
 namespace milvus {
 namespace exec {
@@ -640,7 +641,8 @@ class SegmentExpr : public Expr {
                 bool allow_any_json_cast_type = false,
                 bool is_json_contains = false,
                 const query::PlanOptions& plan_options = {},
-                const segcore::SegmentReadSnapshot* snapshot = nullptr)
+                const segcore::SegmentReadSnapshot* snapshot = nullptr,
+                bool structure_only = false)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
           snapshot_(snapshot),
@@ -657,13 +659,13 @@ class SegmentExpr : public Expr {
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",
                         batch_size_));
-        InitSegmentExpr();
+        InitSegmentExpr(structure_only);
     }
 
     virtual ~SegmentExpr();
 
     void
-    InitSegmentExpr() {
+    InitSegmentExpr(bool structure_only) {
         auto field_meta = snapshot_ ? snapshot_->GetFieldMeta(field_id_)
                                     : segment_->get_field_meta(field_id_);
         field_type_ = field_meta.get_data_type();
@@ -689,7 +691,9 @@ class SegmentExpr : public Expr {
                                             : segment_->HasFieldData(field_id_);
         auto [column, view] = CaptureDataScanResources();
         skip_view_ = std::move(view);
-        if (has_field_data_at_init_ && column &&
+        // Structure-only reads can use VOE before opening a lazy column.
+        // The fallback prepares the column with the same OpContext.
+        if (!structure_only && has_field_data_at_init_ && column &&
             segment_->type() == SegmentType::Sealed) {
             column->Prepare(op_ctx_);
         }
@@ -2150,13 +2154,37 @@ class SegmentExpr : public Expr {
             MoveCursorForIndex();
             return valid;
         }
-        TargetBitmap valid(elem_count, true);
         if (!is_element_nullable_) {
             if (input == nullptr) {
                 MoveCursor();
             }
-            return valid;
+            return TargetBitmap(elem_count, true);
         }
+        if (const auto* voe = GetVoeColumn()) {
+            const auto mapping = GetStructElementOffsets(field_id_);
+            if (mapping) {
+                using Rows = segcore::VoeColumn::Rows;
+                const auto start =
+                    input
+                        ? 0
+                        : mapping->ElementIDRangeOfRow(current_data_global_pos_)
+                              .first;
+                const Rows elements =
+                    input ? Rows{OffsetView::From(input->data(), elem_count)}
+                          : Rows{ColumnInterface::RowRange{start, elem_count}};
+                if (auto bits = voe->ReadValidity(
+                        op_ctx_,
+                        elements,
+                        segcore::VoeColumn::Domain{
+                            1, mapping->GetTotalElementCount()})) {
+                    if (!input) {
+                        MoveCursor();
+                    }
+                    return std::move(*bits);
+                }
+            }
+        }
+        TargetBitmap valid(elem_count, true);
         TargetBitmap unused(elem_count, true);
         auto mark_nulls = []<FilterType filter_type = FilterType::sequential>(
             const ElementValidityOnly* data,
@@ -2765,6 +2793,13 @@ class SegmentExpr : public Expr {
             if (batch_size == 0) {
                 return;
             }
+            const auto offsets = OffsetView::From(input.data(), batch_size);
+            if (const auto* voe = GetVoeColumn()) {
+                if (auto bits = voe->ReadValidity(op_ctx_, offsets)) {
+                    valid_result = std::move(*bits);
+                    return;
+                }
+            }
             const auto resources = CaptureDataScanResources();
             const auto& column = resources.first;
             AssertInfo(column != nullptr,
@@ -2774,7 +2809,7 @@ class SegmentExpr : public Expr {
                 return;
             }
             TakeOptions options;
-            options.offsets = OffsetView::From(input.data(), batch_size);
+            options.offsets = offsets;
             options.pin_policy = TakePinPolicy::Batch;
             auto result = column->Take(op_ctx_, options);
             AssertInfo(result != nullptr,
@@ -2804,9 +2839,23 @@ class SegmentExpr : public Expr {
         return valid_result;
     }
 
+    const segcore::VoeColumn*
+    GetVoeColumn() const {
+        return snapshot_ ? snapshot_->GetVoeColumn(field_id_) : nullptr;
+    }
+
     TargetBitmap
     ScanValidity() {
         const auto batch_size = GetNextBatchSize();
+        if (const auto* voe = GetVoeColumn()) {
+            if (auto bits = voe->ReadValidity(
+                    op_ctx_,
+                    ColumnInterface::RowRange{current_data_global_pos_,
+                                              batch_size})) {
+                AdvanceDataCursor(batch_size);
+                return std::move(*bits);
+            }
+        }
         TargetBitmap valid_result(batch_size);
         valid_result.set();
         const auto window_start = current_data_global_pos_;

@@ -25,6 +25,7 @@ import (
 	"github.com/magiconair/properties/assert"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -744,7 +745,28 @@ func (s *CompactionPlanHandlerSuite) TestRemoveTasksByChannel() {
 
 	s.handler.submitTask(t1)
 	s.handler.restoreTask(t2)
+	backfill := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID: 19533, Channel: ch, Type: datapb.CompactionType_UpdateGlobalStatsCompaction,
+		State: datapb.CompactionTaskState_executing, InputSegments: []int64{101},
+	}, nil, s.mockMeta, s.compactionTaskMeta, nil)
+	s.handler.restoreTask(backfill)
 	s.handler.RemoveTasksByChannel(ch)
+	s.Contains(s.handler.executingTasks, backfill.GetTaskID())
+	s.NotContains(s.handler.executingTasks, t2.GetTaskID())
+}
+
+func TestGlobalStatsDeferredBackfillLosesQueueSlot(t *testing.T) {
+	c := &Inspector{
+		queueTasks:    NewCompactionQueue(1, func(ctask.CompactionTask) int { return 0 }),
+		cleaningTasks: make(map[int64]ctask.CompactionTask),
+	}
+	task := ctask.NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_UpdateGlobalStatsCompaction}, nil, nil, nil, nil)
+	require.NoError(t, c.submitTask(task))
+	deferred, err := c.queueTasks.Dequeue()
+	require.NoError(t, err)
+	require.NoError(t, c.queueTasks.Enqueue(ctask.NewMixCompactionTask(&datapb.CompactionTask{PlanID: 2}, nil, nil, nil, nil)))
+	c.requeueDeferred(deferred)
+	require.Same(t, task, c.cleaningTasks[1])
 }
 
 func (s *CompactionPlanHandlerSuite) TestGetCompactionTask() {

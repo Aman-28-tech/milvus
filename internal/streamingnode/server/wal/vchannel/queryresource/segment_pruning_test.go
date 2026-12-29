@@ -5,18 +5,23 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
+	"github.com/milvus-io/milvus/internal/views/optimizer/pruning"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -315,5 +320,100 @@ func TestHybridSelectionsEncodeWithinPartitionScope(t *testing.T) {
 			}
 			require.ElementsMatch(t, union, actual)
 		})
+	}
+}
+
+func TestScalarClusterPruningUnmarshalsPlanOnceAcrossPartitions(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+		},
+	}
+	const numPartitions = 6
+	bindings := make(map[int64]*clusterquery.Binding, numPartitions)
+	segments := make(map[int64]clusterquery.Segment, numPartitions*2)
+	qnPartitions := make([]*viewpb.QueryViewOfPartition, 0, numPartitions)
+
+	for p := int64(1); p <= numPartitions; p++ {
+		keepSeg := p*10 + 1
+		pruneSeg := p*10 + 2
+		r1 := &clusteringpb.ScalarGroupRange{
+			GroupId:      1,
+			LowerBound:   &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 0}},
+			UpperBound:   &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 10}},
+			IncludeLower: true,
+			IncludeUpper: true,
+		}
+		r2 := &clusteringpb.ScalarGroupRange{
+			GroupId:      2,
+			LowerBound:   &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 100}},
+			UpperBound:   &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 200}},
+			IncludeLower: true,
+			IncludeUpper: true,
+		}
+		bindings[p] = &clusterquery.Binding{
+			Snapshot: &clusteringpb.ClusterStatsSnapshot{
+				FormatVersion: clusterutil.SnapshotFormatVersion,
+				Scope:         &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: p, Channel: "v1", FieldId: 101},
+				Version:       1,
+				DataType:      schemapb.DataType_Int64,
+				Groups: []*clusteringpb.GroupState{
+					{GroupId: 1, ScalarRange: r1},
+					{GroupId: 2, ScalarRange: r2},
+				},
+				Spec: &clusteringpb.ClusterStatsSnapshot_Scalar{
+					Scalar: &clusteringpb.ScalarClusterSpec{Ranges: []*clusteringpb.ScalarGroupRange{r1, r2}},
+				},
+			},
+		}
+		segments[keepSeg] = clusterquery.Segment{ID: keepSeg, Partition: p, Group: 1, Rows: 50}
+		segments[pruneSeg] = clusterquery.Segment{ID: pruneSeg, Partition: p, Group: 2, Rows: 50}
+		qnPartitions = append(qnPartitions, &viewpb.QueryViewOfPartition{
+			PartitionId: p,
+			SegmentIds:  []int64{keepSeg, pruneSeg},
+		})
+	}
+
+	var seenPlan *planpb.PlanNode
+	var evalCalls int
+	var origFn func(*schemapb.CollectionSchema, *clusteringpb.ClusterStatsSnapshot, *planpb.PlanNode) map[int64]bool
+	patch := mockey.Mock(pruning.PruneScalarClusterGroupsWithPlan).Origin(&origFn).To(
+		func(s *schemapb.CollectionSchema, snap *clusteringpb.ClusterStatsSnapshot, parsed *planpb.PlanNode) map[int64]bool {
+			evalCalls++
+			if seenPlan == nil {
+				seenPlan = parsed
+			} else {
+				require.Same(t, seenPlan, parsed, "all partitions in one subquery must share the single decoded PlanNode")
+			}
+			return origFn(s, snap, parsed)
+		},
+	).Build()
+	defer patch.UnPatch()
+
+	o := globalOptimizer{
+		schema:      schema,
+		clusterView: &clusterquery.PinnedClusterView{Partitions: bindings, Segments: segments},
+	}
+	view := &viewpb.QueryViewOfShard{
+		QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: 1, Partitions: qnPartitions}},
+	}
+	plan := &viewpb.QueryPlan{
+		WorkNodes: pruningWorkers()[:1],
+		Request: &viewpb.QueryPlan_LegacyRetrieveRequest{
+			LegacyRetrieveRequest: &internalpb.RetrieveRequest{
+				SerializedExprPlan: pruningPredicate(t, 5),
+			},
+		},
+	}
+
+	summary, err := o.OptimizePlan(t.Context(), plan, view)
+	require.NoError(t, err)
+	require.Equal(t, numPartitions, evalCalls)
+	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering), summary.GetFlags())
+	sel := qviews.SegmentSelector(plan.WorkNodes[0].GetSegmentSelection())
+	for p := int64(1); p <= numPartitions; p++ {
+		require.True(t, sel(p*10+1))
+		require.False(t, sel(p*10+2))
 	}
 }

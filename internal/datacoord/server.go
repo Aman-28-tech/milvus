@@ -68,6 +68,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	dataviewapi "github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -195,6 +196,7 @@ type Server struct {
 	indexInspector                   *index.IndexInspector
 	manifestIndexBackfillInspector   *index.ManifestIndexBackfillInspector
 	analyzeInspector                 *analyze.AnalyzeInspector
+	clusterMaintenance               compaction.ClusterMaintenance
 	talonPrewarmInspector            *TalonPrewarmInspector
 	segmentChangeInspector           *segmentChangeInspector
 	externalCollectionRefreshManager externalrefresh.ExternalCollectionRefreshManager
@@ -658,10 +660,8 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 			return s.importMeta.GetJob(ctx, jobID) != nil
 		},
 		ActiveRefreshRefs: func() ([]*clusteringpb.ClusterSnapshotRef, []*clusteringpb.ClusterSnapshotRef) {
-			if provider, ok := s.compactionTriggerManager.(interface {
-				ActiveClusterRefreshSnapshots() ([]*clusteringpb.ClusterSnapshotRef, []*clusteringpb.ClusterSnapshotRef)
-			}); ok {
-				return provider.ActiveClusterRefreshSnapshots()
+			if s.clusterMaintenance != nil {
+				return s.clusterMaintenance.ActiveRefreshSnapshots()
 			}
 			return nil, nil
 		},
@@ -1038,6 +1038,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	s.domainMetas = recoveredDomainMetas
 	s.importMeta = recoveredImports
 	s.dataViewManager = manager
+	manager.RegisterDataViewListener(func(collectionID int64, view *dataviewapi.CollectionDataView) {
+		if view != nil {
+			recoveredMeta.NotifyClusterMaintenance(collectionID)
+		}
+	})
 	s.watchCollectionMetrics()
 	s.watchCollectionAlters()
 	return nil
@@ -1075,10 +1080,9 @@ func (s *Server) watchCollectionMetrics() {
 	s.metaStore.OnCollectionRemoved(func(collectionID int64) {
 		update(func() { created.Remove(collectionID) })
 		metrics.CleanupDataCoordWithCollectionID(collectionID)
-		if aborter, ok := s.compactionTriggerManager.(interface{ AbortClusterCollectionTasks(context.Context, int64) }); ok {
-			aborter.AbortClusterCollectionTasks(s.ctx, collectionID)
-		} else if cleaner, ok := s.compactionTriggerManager.(interface{ ClearClusterCollectionMaintenance(int64) }); ok {
-			cleaner.ClearClusterCollectionMaintenance(collectionID)
+		if s.clusterMaintenance != nil {
+			s.clusterMaintenance.AbortCollectionTasks(s.ctx, collectionID)
+			s.clusterMaintenance.ClearCollectionState(collectionID)
 		}
 		if s.meta != nil {
 			s.meta.ClearClusterCollectionState(collectionID)
@@ -1113,14 +1117,17 @@ func (s *Server) watchCollectionAlters() {
 			meta.NotifyCollectionIndexBuild(s.notifyIndexChan, updated.ID)
 		}
 		meta.NotifyCollectionStatsBuild(s.notifyStatsChan, updated.ID)
+		if s.meta != nil {
+			s.meta.NotifyClusterMaintenance(updated.ID)
+		}
 	})
 }
 
 func (s *Server) initAnalyzeInspector() {
 	if s.analyzeInspector == nil {
 		s.analyzeInspector = analyze.NewAnalyzeInspector(s.ctx, s.meta, s.analyzeMeta, s.globalScheduler)
-		if mgr, ok := s.compactionTriggerManager.(*compaction.CompactionTriggerManager); ok {
-			s.analyzeInspector.SetOnStatsTaskComplete(mgr.SignalClusterMaintenance)
+		if s.clusterMaintenance != nil {
+			s.analyzeInspector.SetOnStatsTaskComplete(s.clusterMaintenance.SignalWakeAll)
 		}
 	}
 }
@@ -1182,7 +1189,8 @@ func (s *Server) initCompaction() error {
 	if s.analyzeInspector != nil {
 		analyzeCallbackRegistrar = s.analyzeInspector
 	}
-	triggerMgr.InitClusterMaintenance(s.analyzeMeta, s.globalScheduler, analyzeCallbackRegistrar)
+	s.clusterMaintenance = triggerMgr.InitClusterMaintenance(s.analyzeMeta, s.globalScheduler, analyzeCallbackRegistrar)
+	s.meta.SetClusterMaintenanceNotifier(s.clusterMaintenance.NotifyCollection)
 	s.compactionTriggerManager = triggerMgr
 	s.compactionTrigger = compaction.NewCompactionTrigger(s.meta, s.indexMeta, s.compactionInspector, s.allocator, s.handler, s.indexEngineVersionManager)
 	return nil
@@ -1281,6 +1289,9 @@ func (s *Server) startTaskScheduler() {
 		s.manifestIndexBackfillInspector.Start()
 	}
 	s.analyzeInspector.Start()
+	if s.clusterMaintenance != nil {
+		s.clusterMaintenance.Start()
+	}
 	s.segmentChangeInspector.Start()
 	// Note: externalCollectionInspector.Start() is called in startServerLoop as a goroutine
 	s.startCollectMetaMetrics(s.serverLoopCtx)
@@ -1472,6 +1483,7 @@ func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 			meta.NotifySegmentStatsBuild(segmentID)
 		}
 	}
+	s.meta.NotifyClusterMaintenance(seg.GetCollectionID())
 
 	// Insert / delta counts come from Statistics. Stats array is iterated
 	// because Statistics doesn't carry a per-segment stat-file count — V3
@@ -1560,6 +1572,9 @@ func (s *Server) Stop() error {
 		return nil
 	}
 	mlog.Info(s.ctx, "datacoord server shutdown")
+	if s.clusterMaintenance != nil {
+		s.clusterMaintenance.Stop()
+	}
 	s.garbageCollector.Close()
 	mlog.Info(s.ctx, "datacoord garbage collector stopped")
 	if s.pkindexGC != nil {

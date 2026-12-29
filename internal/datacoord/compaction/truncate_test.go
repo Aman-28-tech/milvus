@@ -8,9 +8,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -43,7 +45,7 @@ func TestPendingTruncateBlocksCompaction(t *testing.T) {
 	require.Len(t, inspector.snapshot(), 1)
 	require.EqualValues(t, 1002, inspector.snapshot()[0].CollectionID)
 
-	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction} {
+	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusterShuffleCompaction} {
 		// Already selected when truncate started.
 		require.ErrorIs(t, enqueueCompaction(t.Context(), inspector, &datapb.CompactionTask{CollectionID: id, Type: typ}), merr.ErrCompactionPlanConflict)
 	}
@@ -73,7 +75,7 @@ func TestPendingTruncateSkipsPolicyViews(t *testing.T) {
 	views, _, err := l0.TriggerOneCollection(ctx, id)
 	require.NoError(t, err)
 	require.Empty(t, views)
-	views, _, err = policy.NewClusteringCompactionPolicy(m, nil, nil, alloc, handler).TriggerOneCollection(ctx, id, true)
+	views, _, err = policy.NewClusterIndexPolicy(m, im, nil, alloc, handler).TriggerOneCollection(ctx, id, true)
 	require.NoError(t, err)
 	require.Empty(t, views)
 	views, _, err = policy.NewForceMergeCompactionPolicy(m, im, alloc, handler).TriggerOneCollection(ctx, id, 1024)
@@ -136,4 +138,57 @@ func TestCompactionRechecksCollectionAfterTruncate(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, _, _, _, err = single.TriggerOneCollection(canceled, id, false)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestTruncateBlocksClusterMaintenanceAndShuffleWithRealDataView(t *testing.T) {
+	ctx := context.Background()
+	mt, _, sched, ctrl, _ := setupClusterMaintenanceFixture(t)
+	_, alloc := newIncrementingRootCoordAllocator(t)
+	handler := meta.NewMockHandlerWithMeta(mt)
+
+	coll := &meta.CollectionInfo{
+		ID: 10,
+		Schema: &schemapb.CollectionSchema{
+			Name: "trunc_cluster_coll",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+			},
+		},
+		Partitions:    []int64{20},
+		VChannelNames: []string{"ch-1"},
+	}
+	mt.AddCollection(coll)
+	_, err := mt.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
+	require.NoError(t, err)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 101, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true, NumOfRows: 20000,
+		Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, LogSize: 12 * meta.MB, MemorySize: 12 * meta.MB}}}},
+	})))
+	_, err = mt.DataViewManager.RecomputeNow(ctx, 10, mt.LoadableProjection)
+	require.NoError(t, err)
+
+	// 1. Broadcast pending truncate blocks both ClusterStatsInit patrol and ClusterIndexPolicy.
+	pending := mockey.Mock(broadcast.HasPendingBroadcast).Return(true).Build()
+	defer pending.UnPatch()
+	ctrl.runOnce(ctx, maintenancePatrol)
+	require.Empty(t, sched.tasks, "pending truncate broadcast must block ClusterStatsInit")
+	views, _, err := policy.NewClusterIndexPolicy(mt, ctrl.indexMeta, ctrl.compactionTaskMeta, alloc, handler).TriggerOneCollection(ctx, 10, true)
+	require.NoError(t, err)
+	require.Empty(t, views)
+
+	// 2. CollectionOnTruncatingKey property also blocks Init and Shuffle policy scheduling.
+	pending.Return(false)
+	coll.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionOnTruncatingKey, Value: "1"}}
+	ctrl.runOnce(ctx, maintenancePatrol)
+	require.Empty(t, sched.tasks, "CollectionOnTruncatingKey property must block ClusterStatsInit")
+	views, _, err = policy.NewClusterIndexPolicy(mt, ctrl.indexMeta, ctrl.compactionTaskMeta, alloc, handler).TriggerOneCollection(ctx, 10, true)
+	require.NoError(t, err)
+	require.Empty(t, views)
+
+	// 3. Once truncate clears, ClusterStatsInit schedules normally on the mounted DataViewManager.
+	coll.Properties = nil
+	ctrl.runOnce(ctx, maintenancePatrol)
+	require.Len(t, sched.tasks, 1)
 }

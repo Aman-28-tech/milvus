@@ -250,8 +250,28 @@ func TestGlobalOptimizerSummaryVectorPruning(t *testing.T) {
 		FieldID:     101,
 		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
 	}}
+	// 3. When partition 2 already has an active vector ClusterStatsSnapshot in clusterView,
+	// legacy vector PartitionStats heuristic pruning must be skipped to avoid double pruning.
+	o.clusterView = &clusterquery.PinnedClusterView{
+		Partitions: map[int64]*clusterquery.Binding{
+			2: {
+				Snapshot: &clusteringpb.ClusterStatsSnapshot{
+					Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
+						Vector: &clusteringpb.VectorClusterSpec{MetricType: "L2"},
+					},
+				},
+			},
+		},
+	}
+	planWithCluster := makePlan(101)
+	summary, err := o.OptimizePlan(t.Context(), planWithCluster, view)
+	require.NoError(t, err)
+	require.Nil(t, summary)
+	require.Len(t, planWithCluster.WorkNodes, 3)
+	o.clusterView = nil
+
 	plan := makePlan(102)
-	summary, err := o.OptimizePlan(t.Context(), plan, view)
+	summary, err = o.OptimizePlan(t.Context(), plan, view)
 	require.NoError(t, err)
 	require.Nil(t, summary)
 	require.Len(t, plan.WorkNodes, 3)
